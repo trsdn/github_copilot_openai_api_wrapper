@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.3.5] - 2026-10-01
+
+### Fixed
+- Translate multipart Chat Completions messages to Responses content:
+  `text` becomes `input_text` (or `output_text` for assistant history), and
+  nested `image_url` becomes `input_image`
+  with a flat URL and preserved image detail. Fixes vision requests returning
+  HTTP 502 with the upstream `invalid_request_body` error.
+- Apply the conversion to direct and fallback Responses routing, with and
+  without streaming, while preserving image compression and tool history.
+  Chat Completions upstream requests retain their original content format.
+
+## [0.3.4] - 2026-09-28
+
+### Fixed
+- Route `gpt-6-sol` through `/responses`, fixing the upstream
+  `unsupported_api_for_model` error exposed to clients as HTTP 502.
+- Route `gpt-5.5`, `gpt-5.6-sol-fast`, `grok-4.5`, `grok-4.6`,
+  `mai-code-1.1-flash`, and `mai-code-1-flash-picker` through `/responses`
+  instead of the unsupported `/chat/completions` upstream endpoint.
+- Retry previously unknown models through `/responses` when Copilot returns the
+  `unsupported_api_for_model` error code, for both streaming and non-streaming requests.
+
+### Deployment compatibility
+- Reconcile the source with the existing 0.3.3 deployment: shared Copilot Chat
+  `0.48.1` / VS Code `1.132.0` headers, GPT-5.6 Luna/Sol/Terra Responses routing,
+  and non-streaming function-tool conversion used by Paperless.
+- Preserve function definitions, tool choice, assistant tool calls, and tool
+  results across the Chat Completions / Responses adapter.
+
 ## [0.3.1] – 2025-04-10
 
 ### Fixed

@@ -10,8 +10,8 @@ const GITHUB_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 const GITHUB_SCOPES: &str = "read:user";
 const GITHUB_BASE_URL: &str = "https://github.com";
 const GITHUB_API_URL: &str = "https://api.github.com";
-const COPILOT_VERSION: &str = "0.26.7";
-const VSCODE_VERSION: &str = "1.95.0";
+pub(crate) const COPILOT_VERSION: &str = "0.48.1";
+pub(crate) const VSCODE_VERSION: &str = "1.132.0";
 const TOKEN_REFRESH_MARGIN: f64 = 300.0;
 
 fn token_path() -> PathBuf {
@@ -292,6 +292,19 @@ mod tests {
         assert!(keys.contains(&"User-Agent"));
         assert!(keys.contains(&"Editor-Version"));
         assert!(keys.contains(&"Editor-Plugin-Version"));
+    }
+
+    #[test]
+    fn github_headers_preserve_deployed_client_versions() {
+        let headers = CopilotAuth::github_headers("test");
+        for (name, expected) in [
+            ("User-Agent", "GitHubCopilotChat/0.48.1"),
+            ("Editor-Version", "vscode/1.132.0"),
+            ("Editor-Plugin-Version", "copilot-chat/0.48.1"),
+        ] {
+            let value = &headers.iter().find(|(key, _)| *key == name).unwrap().1;
+            assert_eq!(value, expected);
+        }
     }
 
     #[tokio::test]

@@ -127,6 +127,32 @@ curl http://localhost:8080/v1/chat/completions \
 
 **Supported parameters:** `model`, `messages`, `temperature`, `top_p`, `max_tokens`, `stream`, `stop`, `n`
 
+### Model endpoint routing
+
+Clients continue to use `POST /v1/chat/completions`, including for `gpt-6-sol`.
+The gateway translates requests for known Responses-only models to Copilot's
+`/responses` endpoint and converts the result back to Chat Completions JSON or SSE.
+For unknown models, an HTTP 400 with the exact upstream error code
+`unsupported_api_for_model` triggers one retry via `/responses`. Other errors
+are returned to the client without an endpoint retry.
+
+Vision clients send the usual Chat Completions content array containing `text`
+and `image_url` blocks. For Responses requests, the gateway translates these to
+`input_text` and `input_image` (assistant history uses `output_text`), preserving
+image URLs (including inline data URLs), image detail, and content order.
+The same conversion applies to streaming
+and automatic endpoint retries; inline image compression happens before routing.
+
+Upstream model limits still apply. Copilot advertises `max_prompt_images: 1`
+for `gpt-6-sol` and `gpt-6-luna` (verified 2026-10-01): send at most one image per
+request, including conversation history. The gateway does not drop or merge
+images to work around this limit.
+
+Non-streaming Responses requests also translate function definitions,
+`tool_choice`, assistant tool calls, and tool results. This preserves the
+function-call flow used by Paperless. Streaming function-call deltas are not
+supported by the existing Responses adapter; use non-streaming for these calls.
+
 ### `GET /v1/models`
 
 List all available models from GitHub Copilot.

@@ -7,7 +7,7 @@ use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::auth::CopilotAuth;
+use crate::auth::{CopilotAuth, COPILOT_VERSION, VSCODE_VERSION};
 
 const COPILOT_CHAT_URL: &str = "https://api.githubcopilot.com/chat/completions";
 const COPILOT_MODELS_URL: &str = "https://api.githubcopilot.com/models";
@@ -16,13 +16,23 @@ const INLINE_IMAGE_MAX_DIMENSION: u32 = 1536;
 const INLINE_IMAGE_REENCODE_THRESHOLD_BYTES: usize = 512 * 1024;
 const INLINE_IMAGE_JPEG_QUALITY: u8 = 80;
 
-/// Models that Copilot only exposes via /responses, not /chat/completions.
-/// Detected by checking `supported_endpoints` in the models list.
+/// Models known to be exposed via /responses, not /chat/completions.
+/// Unknown models are also retried via /responses when the upstream error identifies them.
 const RESPONSES_ONLY_MODELS: &[&str] = &[
     "gpt-5.4-mini",
     "gpt-5.3-codex",
     "gpt-5.2-codex",
     "goldeneye",
+    "gpt-5.5",
+    "gpt-5.6-luna",
+    "gpt-5.6-sol",
+    "gpt-5.6-sol-fast",
+    "gpt-5.6-terra",
+    "gpt-6-sol",
+    "grok-4.5",
+    "grok-4.6",
+    "mai-code-1.1-flash",
+    "mai-code-1-flash-picker",
 ];
 
 const DEFAULT_MODELS: &[&str] = &[
@@ -88,9 +98,9 @@ impl CopilotClient {
             ("Authorization", format!("Bearer {token}")),
             ("Content-Type", "application/json".into()),
             ("Accept", "application/json".into()),
-            ("User-Agent", "GitHubCopilotChat/0.1".into()),
-            ("Editor-Version", "vscode/1.95.0".into()),
-            ("Editor-Plugin-Version", "copilot-chat/0.22.0".into()),
+            ("User-Agent", format!("GitHubCopilotChat/{COPILOT_VERSION}")),
+            ("Editor-Version", format!("vscode/{VSCODE_VERSION}")),
+            ("Editor-Plugin-Version", format!("copilot-chat/{COPILOT_VERSION}")),
             ("Openai-Intent", "conversation-panel".into()),
             ("Copilot-Integration-Id", "vscode-chat".into()),
         ])
@@ -125,6 +135,10 @@ impl CopilotClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
+            if is_unsupported_chat_endpoint(status, &body) {
+                tracing::warn!(%model, "Copilot rejected chat endpoint; retrying via /responses");
+                return self.chat_completions_via_responses(payload).await;
+            }
             return Err(format!("Copilot API error (HTTP {status}): {body}"));
         }
 
@@ -170,6 +184,11 @@ impl CopilotClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
+            if is_unsupported_chat_endpoint(status, &body) {
+                tracing::warn!(%model, "Copilot rejected chat endpoint; retrying via /responses");
+                let stream = self.chat_completions_stream_via_responses(payload).await?;
+                return Ok(Box::pin(stream));
+            }
             return Err(format!("Copilot API error (HTTP {status}): {body}"));
         }
 
@@ -282,6 +301,15 @@ fn is_responses_only(model: &str) -> bool {
     RESPONSES_ONLY_MODELS.contains(&model)
 }
 
+fn is_unsupported_chat_endpoint(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST
+        && serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|value| value.pointer("/error/code")?.as_str().map(str::to_owned))
+            .as_deref()
+            == Some("unsupported_api_for_model")
+}
+
 fn compress_inline_images(value: &mut Value) -> usize {
     match value {
         Value::Object(map) => map
@@ -341,15 +369,99 @@ fn compress_data_url_image(data_url: &str) -> Option<String> {
     ))
 }
 
+fn to_responses_message(message: &Value) -> Value {
+    let mut message = message.clone();
+    let text_type = if message["role"] == "assistant" {
+        "output_text"
+    } else {
+        "input_text"
+    };
+    if let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) {
+        for part in content {
+            if part["type"] == "text" {
+                part["type"] = Value::String(text_type.into());
+            } else if part["type"] == "image_url"
+                && let Some(image) = part.get("image_url").and_then(Value::as_object)
+                && let Some(url) = image.get("url").filter(|url| url.is_string())
+            {
+                let mut translated = part.clone();
+                translated["type"] = Value::String("input_image".into());
+                translated["image_url"] = url.clone();
+                if let Some(detail) = image.get("detail") {
+                    translated["detail"] = detail.clone();
+                }
+                *part = translated;
+            }
+            // Leave unsupported or malformed blocks intact for upstream validation.
+        }
+    }
+    message
+}
+
 /// Translate a chat/completions payload into a /responses API payload.
 fn to_responses_payload(payload: &Value, stream: bool) -> Value {
     let mut out = serde_json::json!({});
     if let Some(m) = payload.get("model") {
         out["model"] = m.clone();
     }
-    // messages → input (same structure, both accept role/content)
-    if let Some(msgs) = payload.get("messages") {
-        out["input"] = msgs.clone();
+    if let Some(messages) = payload.get("messages").and_then(Value::as_array) {
+        let mut input = Vec::new();
+        for message in messages {
+            if message["role"] == "tool" {
+                input.push(serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": message["tool_call_id"],
+                    "output": message["content"],
+                }));
+            } else if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                if !message["content"].is_null() {
+                    let mut text_message = to_responses_message(message);
+                    if let Some(object) = text_message.as_object_mut() {
+                        object.remove("tool_calls");
+                    }
+                    input.push(text_message);
+                }
+                for call in calls {
+                    input.push(serde_json::json!({
+                        "type": "function_call",
+                        "call_id": call["id"],
+                        "name": call["function"]["name"],
+                        "arguments": call["function"]["arguments"],
+                    }));
+                }
+            } else {
+                input.push(to_responses_message(message));
+            }
+        }
+        out["input"] = Value::Array(input);
+    } else if let Some(messages) = payload.get("messages") {
+        out["input"] = messages.clone();
+    }
+    if let Some(tools) = payload.get("tools").and_then(Value::as_array) {
+        out["tools"] = Value::Array(
+            tools.iter().map(|tool| {
+                if tool["type"] == "function"
+                    && let Some(function) = tool.get("function").and_then(Value::as_object)
+                {
+                    let mut function = Value::Object(function.clone());
+                    function["type"] = Value::String("function".into());
+                    return function;
+                }
+                tool.clone()
+            }).collect(),
+        );
+    } else if let Some(tools) = payload.get("tools") {
+        out["tools"] = tools.clone();
+    }
+    if let Some(choice) = payload.get("tool_choice") {
+        out["tool_choice"] = if choice["type"] == "function" {
+            serde_json::json!({"type": "function", "name": choice["function"]["name"]})
+        } else {
+            choice.clone()
+        };
+    }
+    if let Some(parallel) = payload.get("parallel_tool_calls") {
+        out["parallel_tool_calls"] = parallel.clone();
     }
     // max_tokens / max_completion_tokens → max_output_tokens (minimum 50 per /responses API)
     if let Some(v) = payload.get("max_completion_tokens").or_else(|| payload.get("max_tokens")) {
@@ -377,6 +489,26 @@ fn from_responses_response(resp: Value, model: &str) -> Value {
         .to_string();
     let input_tokens = resp["usage"]["input_tokens"].as_u64().unwrap_or(0);
     let output_tokens = resp["usage"]["output_tokens"].as_u64().unwrap_or(0);
+    let mut message = serde_json::json!({"role": "assistant", "content": content});
+    let mut tool_calls = Vec::new();
+    if let Some(output) = resp["output"].as_array() {
+        for item in output.iter().filter(|item| item["type"] == "function_call") {
+            tool_calls.push(serde_json::json!({
+                "id": item["call_id"],
+                "type": "function",
+                "function": {"name": item["name"], "arguments": item["arguments"]},
+            }));
+        }
+    }
+    let finish_reason = if tool_calls.is_empty() {
+        "stop"
+    } else {
+        if content.is_empty() {
+            message["content"] = Value::Null;
+        }
+        message["tool_calls"] = Value::Array(tool_calls);
+        "tool_calls"
+    };
     serde_json::json!({
         "id": id,
         "object": "chat.completion",
@@ -384,8 +516,8 @@ fn from_responses_response(resp: Value, model: &str) -> Value {
         "model": resp_model,
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": content},
-            "finish_reason": "stop"
+            "message": message,
+            "finish_reason": finish_reason
         }],
         "usage": {
             "prompt_tokens": input_tokens,
@@ -573,6 +705,240 @@ fn normalize_chat_stream_chunk(event: &mut Value) {
 #[cfg(test)]
 mod responses_tests {
     use super::*;
+
+    #[test]
+    fn test_known_responses_only_models() {
+        for model in [
+            "gpt-5.5",
+            "gpt-5.6-luna",
+            "gpt-5.6-sol",
+            "gpt-5.6-sol-fast",
+            "gpt-5.6-terra",
+            "gpt-6-sol",
+            "grok-4.5",
+            "grok-4.6",
+            "mai-code-1.1-flash",
+            "mai-code-1-flash-picker",
+        ] {
+            assert!(is_responses_only(model), "{model} should use /responses");
+        }
+
+        assert!(!is_responses_only("gpt-4.1"));
+    }
+
+    #[test]
+    fn test_detects_unsupported_chat_endpoint_error() {
+        let body = serde_json::json!({
+            "error": {
+                "message": "model is not accessible via the /chat/completions endpoint",
+                "code": "unsupported_api_for_model"
+            }
+        })
+        .to_string();
+
+        assert!(is_unsupported_chat_endpoint(
+            reqwest::StatusCode::BAD_REQUEST,
+            &body
+        ));
+        assert!(!is_unsupported_chat_endpoint(
+            reqwest::StatusCode::BAD_GATEWAY,
+            &body
+        ));
+        for body in [
+            "not JSON",
+            r#"{"error":{"code":"invalid_request_error"}}"#,
+            r#"{"error":{"message":"unsupported_api_for_model"}}"#,
+            r#"{"code":"unsupported_api_for_model"}"#,
+        ] {
+            assert!(!is_unsupported_chat_endpoint(reqwest::StatusCode::BAD_REQUEST, body));
+        }
+    }
+
+    #[test]
+    fn test_to_responses_payload_preserves_function_tools() {
+        let function = serde_json::json!({
+            "name": "report_status",
+            "description": "Report status",
+            "parameters": {
+                "type": "object",
+                "properties": {"status": {"type": "string"}},
+                "required": ["status"],
+                "additionalProperties": false,
+            },
+            "strict": true,
+        });
+        let payload = serde_json::json!({
+            "model": "gpt-5.6-luna",
+            "messages": [{"role": "user", "content": "Report OK"}],
+            "tools": [{"type": "function", "function": function}],
+            "tool_choice": {"type": "function", "function": {"name": "report_status"}},
+            "parallel_tool_calls": false,
+        });
+        let out = to_responses_payload(&payload, false);
+        let mut expected = function;
+        expected["type"] = Value::String("function".into());
+        assert_eq!(out["tools"], serde_json::json!([expected]));
+        assert_eq!(out["tool_choice"], serde_json::json!({
+            "type": "function", "name": "report_status",
+        }));
+        assert_eq!(out["parallel_tool_calls"], false);
+        assert_eq!(out["input"], payload["messages"]);
+    }
+
+    #[test]
+    fn test_to_responses_payload_preserves_tool_choice_modes() {
+        for choice in ["auto", "none", "required"] {
+            let payload = serde_json::json!({"tool_choice": choice});
+            assert_eq!(to_responses_payload(&payload, false)["tool_choice"], choice);
+        }
+    }
+
+    #[test]
+    fn test_to_responses_payload_preserves_function_history() {
+        let payload = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "Report OK"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "report_status", "arguments": "{\"status\":\"OK\"}"},
+                    }],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "{\"saved\":true}"},
+            ],
+        });
+        let out = to_responses_payload(&payload, false);
+        assert_eq!(out["input"], serde_json::json!([
+            {"role": "user", "content": "Report OK"},
+            {
+                "type": "function_call", "call_id": "call_1",
+                "name": "report_status", "arguments": "{\"status\":\"OK\"}",
+            },
+            {
+                "type": "function_call_output", "call_id": "call_1",
+                "output": "{\"saved\":true}",
+            },
+        ]));
+    }
+
+    #[test]
+    fn test_vision_payload_translates_text_images_and_detail() {
+        let payload = serde_json::json!({
+            "model": "gpt-6-sol",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Compare these images."},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "https://example.invalid/image.png", "detail": "high"},
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/jpeg;base64,test"},
+                    },
+                ],
+            }],
+        });
+        let original = payload.clone();
+        for stream in [false, true] {
+            let out = to_responses_payload(&payload, stream);
+            assert_eq!(out["input"], serde_json::json!([{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Compare these images."},
+                    {
+                        "type": "input_image",
+                        "image_url": "https://example.invalid/image.png",
+                        "detail": "high",
+                    },
+                    {"type": "input_image", "image_url": "data:image/jpeg;base64,test"},
+                ],
+            }]));
+            assert_eq!(out["stream"], stream);
+        }
+        assert_eq!(payload, original);
+    }
+
+    #[test]
+    fn test_vision_payload_preserves_text_and_tool_history() {
+        let payload = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "Analyze images."}]},
+                {"role": "developer", "content": "Keep the answer short."},
+                {"role": "user", "content": [{"type": "text", "text": "Report the color."}]},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Reporting."}],
+                    "tool_calls": [{
+                        "id": "call_vision", "type": "function",
+                        "function": {"name": "report_color", "arguments": "{\"color\":\"red\"}"},
+                    }],
+                },
+                {"role": "tool", "tool_call_id": "call_vision", "content": "{\"saved\":true}"},
+                {"role": "assistant", "content": null},
+            ],
+        });
+        let out = to_responses_payload(&payload, false);
+        assert_eq!(out["input"], serde_json::json!([
+            {"role": "system", "content": [{"type": "input_text", "text": "Analyze images."}]},
+            {"role": "developer", "content": "Keep the answer short."},
+            {"role": "user", "content": [{"type": "input_text", "text": "Report the color."}]},
+            {"role": "assistant", "content": [{"type": "output_text", "text": "Reporting."}]},
+            {
+                "type": "function_call", "call_id": "call_vision",
+                "name": "report_color", "arguments": "{\"color\":\"red\"}",
+            },
+            {"type": "function_call_output", "call_id": "call_vision", "output": "{\"saved\":true}"},
+            {"role": "assistant", "content": null},
+        ]));
+    }
+
+    #[test]
+    fn test_vision_payload_does_not_discard_unrecognized_content() {
+        let payload = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Already translated."},
+                    {"type": "input_image", "image_url": "https://example.invalid/image.jpg"},
+                    {"type": "unknown", "data": "preserve for upstream validation"},
+                    {"type": "image_url", "image_url": {"detail": "low"}},
+                    {"type": "image_url", "image_url": {"url": 123}},
+                    null,
+                ],
+            }],
+        });
+        assert_eq!(to_responses_payload(&payload, false)["input"], payload["messages"]);
+    }
+
+    #[test]
+    fn test_from_responses_response_preserves_function_calls() {
+        let resp = serde_json::json!({
+            "id": "resp_tools",
+            "model": "gpt-5.6-luna",
+            "output": [
+                {"type": "reasoning", "summary": []},
+                {
+                    "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "report_status", "arguments": "{\"status\":\"OK\"}",
+                },
+            ],
+            "usage": {"input_tokens": 20, "output_tokens": 10},
+        });
+        let result = from_responses_response(resp, "gpt-5.6-luna");
+        assert_eq!(result["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(result["choices"][0]["message"]["content"], Value::Null);
+        assert_eq!(result["choices"][0]["message"]["tool_calls"], serde_json::json!([{
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "report_status", "arguments": "{\"status\":\"OK\"}"},
+        }]));
+        assert_eq!(result["usage"]["total_tokens"], 30);
+    }
 
     #[test]
     fn test_from_responses_response_parses_content() {
